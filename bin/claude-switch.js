@@ -1,0 +1,200 @@
+#!/usr/bin/env node
+// Logins never leave this machine: profiles live in the macOS Keychain, or in
+// files next to Claude Code's own credentials file on Windows and Linux.
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { execFileSync, spawnSync } = require('child_process');
+
+const HOME = os.homedir();
+const CONFIG_DIR = process.env.CLAUDE_CONFIG_DIR || path.join(HOME, '.claude');
+const STATE = process.env.CLAUDE_SWITCH_STATE || (process.env.CLAUDE_CONFIG_DIR ? path.join(CONFIG_DIR, '.claude.json') : path.join(HOME, '.claude.json'));
+const MAC = process.platform === 'darwin' && !process.env.CLAUDE_SWITCH_FILE_BACKEND;
+const WIN = process.platform === 'win32';
+
+const USAGE = `claude-switch                 list profiles, mark the active one
+claude-switch NAME            switch to NAME
+claude-switch NAME --dry-run  show what a switch would do, change nothing
+claude-switch NAME --force    switch even with sessions open (restart them right after)
+claude-switch add NAME        sign in with a new account and save it as NAME
+claude-switch save NAME       save the current login as NAME
+claude-switch setup           add the \`cc\` shortcut to your shell`;
+
+const die = (msg) => { console.error(msg); process.exit(1); };
+
+// Keychain names match the original Python tool, so existing Mac profiles carry over.
+const LIVE = 'Claude Code-credentials';
+const PREFIX = 'Claude Code-profile-';
+const keychain = {
+  read(service) {
+    const r = spawnSync('security', ['find-generic-password', '-s', service, '-w'], { encoding: 'utf8' });
+    return r.status === 0 && r.stdout.trim() ? JSON.parse(r.stdout) : null;
+  },
+  write(service, data) {
+    execFileSync('security', ['add-generic-password', '-U', '-a', os.userInfo().username,
+      '-s', service, '-w', JSON.stringify(data)], { stdio: 'ignore' });
+  },
+  names() {
+    const out = spawnSync('security', ['dump-keychain'], { encoding: 'utf8', maxBuffer: 64 << 20 }).stdout || '';
+    const tag = `"svce"<blob>="${PREFIX}`;
+    return [...new Set(out.split('\n').filter((l) => l.includes(tag))
+      .map((l) => l.split(PREFIX)[1].replace(/"\s*$/, '')))].sort();
+  },
+};
+
+const PROFILE_DIR = path.join(CONFIG_DIR, 'switch-profiles');
+const LIVE_FILE = path.join(CONFIG_DIR, '.credentials.json');
+const fileOf = (service) => service === LIVE ? LIVE_FILE : path.join(PROFILE_DIR, service.slice(PREFIX.length) + '.json');
+const files = {
+  read(service) {
+    try { return JSON.parse(fs.readFileSync(fileOf(service), 'utf8')); } catch { return null; }
+  },
+  write(service, data) {
+    fs.mkdirSync(path.dirname(fileOf(service)), { recursive: true, mode: 0o700 });
+    atomicWrite(fileOf(service), JSON.stringify(data));
+  },
+  names() {
+    try { return fs.readdirSync(PROFILE_DIR).filter((f) => f.endsWith('.json')).map((f) => f.slice(0, -5)).sort(); }
+    catch { return []; }
+  },
+};
+
+const store = MAC ? keychain : files;
+
+function atomicWrite(file, text) {
+  const tmp = `${file}.switch-${process.pid}`;
+  fs.writeFileSync(tmp, text, { mode: 0o600 });
+  // Windows refuses a rename over a file another process has open; live sessions hold these briefly.
+  for (let i = 0; ; i++) {
+    try { fs.renameSync(tmp, file); return; } catch (e) {
+      if (!WIN || i >= 20) { fs.rmSync(tmp, { force: true }); throw e; }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+    }
+  }
+}
+
+const uuidOf = (oauth) => (oauth || {}).accountUuid;
+const readState = () => JSON.parse(fs.readFileSync(STATE, 'utf8'));
+const readStateAccount = () => readState().oauthAccount;
+function writeStateAccount(account) {
+  // Live sessions rewrite this file; change one key only.
+  const state = readState();
+  state.oauthAccount = account;
+  atomicWrite(STATE, JSON.stringify(state, null, 2));
+}
+
+function activeName(live) {
+  const u = uuidOf(live.claudeAiOauth);
+  return store.names().find((n) => uuidOf((store.read(PREFIX + n) || {}).claudeAiOauth) === u) || null;
+}
+
+function saveCurrent(name, live) {
+  live = live || store.read(LIVE);
+  if (!live || !live.claudeAiOauth) die('No Claude Code login found; run `claude` and log in first.');
+  let acct = readStateAccount();
+  if (uuidOf(acct) !== uuidOf(live.claudeAiOauth)) acct = (store.read(PREFIX + name) || {}).oauthAccount || acct;
+  store.write(PREFIX + name, { claudeAiOauth: live.claudeAiOauth, oauthAccount: acct });
+}
+
+// Refresh tokens rotate, so the outgoing profile must get the latest ones.
+function resaveActive(live) {
+  const n = activeName(live);
+  if (n) saveCurrent(n, live);
+  return n;
+}
+
+function status() {
+  const live = store.read(LIVE) || {};
+  const cur = activeName(live);
+  const names = store.names();
+  if (!names.length) return console.log('No saved profiles. Run: claude-switch save NAME');
+  for (const n of names) {
+    const email = ((store.read(PREFIX + n) || {}).oauthAccount || {}).emailAddress || '?';
+    console.log(`${n === cur ? '*' : ' '} ${n.padEnd(10)} ${email}`);
+  }
+  if (live.claudeAiOauth && !cur) console.log('! the active login matches no saved profile; save it with: claude-switch save NAME');
+}
+
+function openSessions() {
+  if (WIN) {
+    // ponytail: counts claude.exe (native install) only; an npm-installed claude runs as node.exe and is missed.
+    const out = spawnSync('tasklist', ['/FO', 'CSV', '/NH'], { encoding: 'utf8' }).stdout || '';
+    return out.split('\n').filter((l) => /^"claude\.exe"/i.test(l)).length;
+  }
+  const out = spawnSync('ps', ['-axo', 'command='], { encoding: 'utf8' }).stdout || '';
+  return out.split('\n').filter((c) => path.basename(c.split(' ')[0]) === 'claude' && !c.includes('--chrome-native-host')).length;
+}
+
+function sameKeys(a, b) {
+  const ka = Object.keys(a || {}).sort().join(), kb = Object.keys(b || {}).sort().join();
+  return ka === kb;
+}
+
+function switchTo(name, dry, force) {
+  const target = store.read(PREFIX + name);
+  if (!target) die(`No profile '${name}'. Saved: ${store.names().join(', ') || 'none'}`);
+  const live = store.read(LIVE) || {};
+  const cur = activeName(live);
+  if (cur === name) return console.log(`Already on ${name}.`);
+  if (dry) {
+    return console.log(`Would save the current login to '${cur || '(unsaved!)'}', then load '${name}' ` +
+      `(${target.oauthAccount.emailAddress}); ${Object.keys(live.mcpOAuth || {}).length} MCP logins kept.`);
+  }
+  if (live.claudeAiOauth && !cur) die('The active login is not saved under any profile; switching would lose it.\nSave it first: claude-switch save NAME');
+  const running = openSessions();
+  if (running && !force) {
+    die(`${running} Claude session(s) still open. Each keeps its login in memory and writes it back when it renews, which undoes the switch.\n` +
+      'Close them (quit VS Code, exit terminal sessions), then run this again. --force switches anyway.');
+  }
+  resaveActive(live);
+  store.write(LIVE, { ...live, claudeAiOauth: target.claudeAiOauth });
+  const check = store.read(LIVE) || {};
+  if (uuidOf(check.claudeAiOauth) !== uuidOf(target.claudeAiOauth) || !sameKeys(check.mcpOAuth, live.mcpOAuth)) {
+    store.write(LIVE, live);
+    die('Write did not verify; restored the previous login.');
+  }
+  writeStateAccount(target.oauthAccount);
+  console.log(`Switched to ${name} (${target.oauthAccount.emailAddress}). Restart open sessions and reload VS Code windows to pick it up.`);
+}
+
+function add(name) {
+  if (store.names().includes(name)) die(`Profile '${name}' already exists.`);
+  const live = store.read(LIVE) || {};
+  if (live.claudeAiOauth && !resaveActive(live)) die('The active login is not saved under any profile; save it first: claude-switch save NAME');
+  const r = spawnSync('claude', ['auth', 'login'], { stdio: 'inherit', shell: WIN });
+  if (r.status !== 0) die('Login did not finish.');
+  saveCurrent(name);
+  console.log(`Saved the new login as ${name}.`);
+}
+
+function setup() {
+  if (WIN) {
+    const prof = spawnSync('powershell', ['-NoProfile', '-Command', '$PROFILE'], { encoding: 'utf8' }).stdout.trim();
+    if (!prof) die('Could not find your PowerShell profile path.');
+    const line = 'function cc { claude-switch @args }';
+    return appendOnce(prof, line, `\n# Claude Code account switch\n${line}\n`, 'Open a new PowerShell window, then run: cc');
+  }
+  // `cc` is the C compiler on macOS and Linux, so it is a shell function rather than an installed command.
+  const rc = path.join(HOME, (process.env.SHELL || '').endsWith('bash') ? '.bashrc' : '.zshrc');
+  const line = 'cc() { claude-switch "$@"; }';
+  appendOnce(rc, line, `\n# Claude Code account switch: \`cc\` lists, \`cc NAME\` switches, \`cc add NAME\` adds\n${line}\n`,
+    'Open a new terminal, then run: cc');
+}
+
+function appendOnce(file, marker, text, next) {
+  const cur = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+  if (cur.includes(marker)) return console.log(`\`cc\` is already set up in ${file}.`);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.appendFileSync(file, text);
+  console.log(`Added \`cc\` to ${file}. ${next}`);
+}
+
+const argv = process.argv.slice(2);
+const dry = argv.includes('--dry-run'), force = argv.includes('--force');
+const args = argv.filter((a) => a !== '--dry-run' && a !== '--force');
+if (!args.length) status();
+else if (args[0] === 'setup' && args.length === 1) setup();
+else if ((args[0] === 'add' || args[0] === 'save') && args.length === 2) {
+  if (args[0] === 'add') add(args[1]); else { saveCurrent(args[1]); console.log(`Saved the current login as ${args[1]}.`); }
+} else if (args.length === 1 && !args[0].startsWith('-') && !['help', '--help', '-h'].includes(args[0])) switchTo(args[0], dry, force);
+else console.log(USAGE);
