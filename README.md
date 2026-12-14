@@ -100,8 +100,19 @@ Shows what would happen and changes nothing.
 | `cc NAME --force` | Switch even with sessions open (restart them right after) |
 | `cc add NAME` | Sign in with a new account and save it as NAME |
 | `cc save NAME` | Save the account you are logged in on now as NAME |
+| `cc rename OLD NEW` | Rename a saved account |
+| `cc remove NAME` | Delete a saved account (not the active one) |
 | `cc help` | Show the commands |
 | `claude-switch setup` | Add the `cc` shortcut to your shell |
+
+## Renaming and removing accounts
+
+```
+cc rename work rizwan
+cc remove personal
+```
+
+Renaming keeps the login; nothing needs signing in again. `remove` refuses the active account, since that would leave your current login unsaved: switch to another account first. A removed account can be added back any time with `cc add NAME`.
 
 ## What changes when you switch
 

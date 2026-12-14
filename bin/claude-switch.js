@@ -18,6 +18,8 @@ claude-switch NAME --dry-run  show what a switch would do, change nothing
 claude-switch NAME --force    switch even with sessions open (restart them right after)
 claude-switch add NAME        sign in with a new account and save it as NAME
 claude-switch save NAME       save the current login as NAME
+claude-switch rename OLD NEW  rename a saved profile
+claude-switch remove NAME     delete a saved profile (not the active one)
 claude-switch setup           add the \`cc\` shortcut to your shell`;
 
 const die = (msg) => { console.error(msg); process.exit(1); };
@@ -31,8 +33,14 @@ const keychain = {
     return r.status === 0 && r.stdout.trim() ? JSON.parse(r.stdout) : null;
   },
   write(service, data) {
+    // The secret goes on argv: `security -i` truncates input near 4 KB, and the live item
+    // (with MCP logins) is far larger. Only same-user processes can read argv on macOS,
+    // and they can already read this item with `security find-generic-password`.
     execFileSync('security', ['add-generic-password', '-U', '-a', os.userInfo().username,
       '-s', service, '-w', JSON.stringify(data)], { stdio: 'ignore' });
+  },
+  remove(service) {
+    spawnSync('security', ['delete-generic-password', '-s', service], { stdio: 'ignore' });
   },
   names() {
     const out = spawnSync('security', ['dump-keychain'], { encoding: 'utf8', maxBuffer: 64 << 20 }).stdout || '';
@@ -52,6 +60,9 @@ const files = {
   write(service, data) {
     fs.mkdirSync(path.dirname(fileOf(service)), { recursive: true, mode: 0o700 });
     atomicWrite(fileOf(service), JSON.stringify(data));
+  },
+  remove(service) {
+    fs.rmSync(fileOf(service), { force: true });
   },
   names() {
     try { return fs.readdirSync(PROFILE_DIR).filter((f) => f.endsWith('.json')).map((f) => f.slice(0, -5)).sort(); }
@@ -167,6 +178,25 @@ function add(name) {
   console.log(`Saved the new login as ${name}.`);
 }
 
+function rename(from, to) {
+  const data = store.read(PREFIX + from);
+  if (!data) die(`No profile '${from}'. Saved: ${store.names().join(', ') || 'none'}`);
+  if (store.names().includes(to)) die(`Profile '${to}' already exists.`);
+  store.write(PREFIX + to, data);
+  if (!store.read(PREFIX + to)) die('Could not save the new name; nothing was changed.');
+  store.remove(PREFIX + from);
+  console.log(`Renamed ${from} to ${to}.`);
+}
+
+function remove(name) {
+  if (!store.read(PREFIX + name)) die(`No profile '${name}'. Saved: ${store.names().join(', ') || 'none'}`);
+  if (activeName(store.read(LIVE) || {}) === name) {
+    die(`'${name}' is the active account; removing it would leave the current login unsaved. Switch to another account first.`);
+  }
+  store.remove(PREFIX + name);
+  console.log(`Removed ${name}. Sign in again with \`cc add ${name}\` if you need it back.`);
+}
+
 function setup() {
   if (WIN) {
     const prof = spawnSync('powershell', ['-NoProfile', '-Command', '$PROFILE'], { encoding: 'utf8' }).stdout.trim();
@@ -196,5 +226,7 @@ if (!args.length) status();
 else if (args[0] === 'setup' && args.length === 1) setup();
 else if ((args[0] === 'add' || args[0] === 'save') && args.length === 2) {
   if (args[0] === 'add') add(args[1]); else { saveCurrent(args[1]); console.log(`Saved the current login as ${args[1]}.`); }
-} else if (args.length === 1 && !args[0].startsWith('-') && !['help', '--help', '-h'].includes(args[0])) switchTo(args[0], dry, force);
+} else if (args[0] === 'rename' && args.length === 3) rename(args[1], args[2]);
+else if (args[0] === 'remove' && args.length === 2) remove(args[1]);
+else if (args.length === 1 && !args[0].startsWith('-') && !['add', 'save', 'rename', 'remove', 'setup'].includes(args[0]) && !['help', '--help', '-h'].includes(args[0])) switchTo(args[0], dry, force);
 else console.log(USAGE);
