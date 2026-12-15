@@ -105,6 +105,7 @@ Shows what would happen and changes nothing.
 | `cc rename OLD NEW` | Rename a saved account |
 | `cc remove NAME` | Delete a saved account (not the active one) |
 | `cc usage` | Show the 5-hour and weekly limits for every saved account |
+| `cc smart` | Switch to the account with the most room, if the active one is near its limit |
 | `cc help` | Show the commands |
 | `claude-switch setup` | Add the `cc` shortcut to your shell |
 
@@ -128,6 +129,16 @@ $ cc usage
 The active account uses the live login as is. A saved account whose access token has expired is renewed first and the new login is saved back to that profile, so the next `cc NAME` still works. If the renewal is refused, the row says so and the profile is left untouched: sign it in again with `cc remove NAME && cc add NAME`.
 
 The limits come from an undocumented Anthropic endpoint. It can change without notice, so this command may break before the switcher itself does.
+
+## Smart switching
+
+`cc smart` reads the same limits as `cc usage`, then decides:
+
+- The active account is under 90% on both its 5-hour and weekly limits: it stays.
+- It is at 90% or more on either: it switches to the account with the lowest usage that is itself under 90%, exactly like `cc NAME` (so close your sessions first, or add `--force`).
+- Every account is near its limit: nothing changes, and it tells you which account frees up first and when.
+
+`cc smart --dry-run` shows the decision without switching.
 
 ## What changes when you switch
 

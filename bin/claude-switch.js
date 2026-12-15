@@ -21,6 +21,7 @@ claude-switch save NAME       save the current login as NAME
 claude-switch rename OLD NEW  rename a saved profile
 claude-switch remove NAME     delete a saved profile (not the active one)
 claude-switch usage           show 5-hour and weekly limits for every profile
+claude-switch smart           switch to the account with the most room, if the active one is near its limit
 claude-switch setup           add the \`cc\` shortcut to your shell`;
 
 const die = (msg) => { console.error(msg); process.exit(1); };
@@ -251,12 +252,12 @@ async function renew(name, data) {
   return fresh;
 }
 
-async function usageRow(name, live) {
+async function limitsOf(name, live) {
   let o;
   if (live) {
     // The active login belongs to the open sessions; renewing it here would race them.
     o = live.claudeAiOauth;
-    if (expired(o)) return 'login expired; open Claude Code once to renew it';
+    if (expired(o)) throw new Error('login expired; open Claude Code once to renew it');
   } else {
     const data = store.read(PREFIX + name);
     o = data.claudeAiOauth;
@@ -265,23 +266,61 @@ async function usageRow(name, live) {
   let r;
   try {
     r = await fetch(USAGE_URL, { headers: { Authorization: `Bearer ${o.accessToken}`, 'anthropic-beta': 'oauth-2025-04-20' }, signal: AbortSignal.timeout(15e3) });
-  } catch { return 'could not reach the usage server'; }
-  if (!r.ok) return `usage request failed (HTTP ${r.status})`;
+  } catch { throw new Error('could not reach the usage server'); }
+  if (!r.ok) throw new Error(`usage request failed (HTTP ${r.status})`);
   const j = await r.json().catch(() => null);
-  if (!j) return 'usage server sent an unexpected reply';
-  return `5h ${pct(j.five_hour)}   week ${pct(j.seven_day)}`;
+  if (!j) throw new Error('usage server sent an unexpected reply');
+  return j;
 }
 
-async function usage() {
+async function allLimits(each) {
   const live = store.read(LIVE) || {};
   const cur = activeName(live);
   const names = store.names();
-  if (!names.length) return console.log('No saved profiles. Run: claude-switch save NAME');
+  if (!names.length) die('No saved profiles. Run: claude-switch save NAME');
+  const rows = [];
   for (const n of names) {
-    let row;
-    try { row = await usageRow(n, n === cur ? live : null); } catch (e) { row = e.message; }
-    console.log(`${n === cur ? '*' : ' '} ${n.padEnd(10)} ${row}`);
+    const row = { n, active: n === cur };
+    try { row.j = await limitsOf(n, row.active ? live : null); } catch (e) { row.err = e.message; }
+    rows.push(row);
+    if (each) each(row);
   }
+  return { cur, rows };
+}
+
+const mark = (r) => `${r.active ? '*' : ' '} ${r.n.padEnd(10)} `;
+
+async function usage() {
+  await allLimits((r) => console.log(mark(r) + (r.err || `5h ${pct(r.j.five_hour)}   week ${pct(r.j.seven_day)}`)));
+}
+
+const util = (w) => w === null ? 0 : w && typeof w.utilization === 'number' ? w.utilization : null;
+// ponytail: fixed 90% cutoff; make it a flag if people want a different margin.
+const NEAR = 90;
+
+// The worse of the two windows decides; an account is usable while both are under NEAR.
+function load(j) {
+  const a = util(j.five_hour), b = util(j.seven_day);
+  return a === null || b === null ? null : Math.max(a, b);
+}
+// When a full account drops back under NEAR: the latest reset among its full windows.
+function freeAt(j) {
+  return Math.max(...[j.five_hour, j.seven_day].filter((w) => util(w) >= NEAR).map((w) => Date.parse(w.resets_at) || Infinity));
+}
+
+async function smart(dry, force) {
+  const { cur, rows } = await allLimits((r) => console.log(mark(r) + (r.err || `5h ${pct(r.j.five_hour)}   week ${pct(r.j.seven_day)}`)));
+  for (const r of rows) r.load = r.j ? load(r.j) : null;
+  const mine = rows.find((r) => r.active);
+  if (!mine || mine.load === null) die(`\nCould not read the limits of the active account${cur ? ` (${cur})` : ''}; not switching.`);
+  if (mine.load < NEAR) return console.log(`\n${cur} still has room (${Math.round(mine.load)}% used); staying on it.`);
+  const best = rows.filter((r) => !r.active && r.load !== null && r.load < NEAR).sort((x, y) => x.load - y.load)[0];
+  if (!best) {
+    const next = rows.filter((r) => r.load !== null).map((r) => ({ n: r.n, t: freeAt(r.j) })).sort((x, y) => x.t - y.t)[0];
+    return console.log(`\nEvery account is near its limit.` + (next && isFinite(next.t) ? ` ${next.n} frees up first, at ${at(new Date(next.t).toISOString())}.` : ''));
+  }
+  console.log(`\n${cur} is at ${Math.round(mine.load)}%; ${best.n} has the most room (${Math.round(best.load)}% used).`);
+  switchTo(best.n, dry, force);
 }
 
 function setup() {
@@ -316,5 +355,6 @@ else if ((args[0] === 'add' || args[0] === 'save') && args.length === 2) {
 } else if (args[0] === 'rename' && args.length === 3) rename(args[1], args[2]);
 else if (args[0] === 'remove' && args.length === 2) remove(args[1]);
 else if (args[0] === 'usage' && args.length === 1) usage().catch((e) => die(e.message));
-else if (args.length === 1 && !args[0].startsWith('-') && !['add', 'save', 'rename', 'remove', 'setup', 'usage'].includes(args[0]) && !['help', '--help', '-h'].includes(args[0])) switchTo(args[0], dry, force);
+else if (args[0] === 'smart' && args.length === 1) smart(dry, force).catch((e) => die(e.message));
+else if (args.length === 1 && !args[0].startsWith('-') && !['add', 'save', 'rename', 'remove', 'setup', 'usage', 'smart'].includes(args[0]) && !['help', '--help', '-h'].includes(args[0])) switchTo(args[0], dry, force);
 else console.log(USAGE);
