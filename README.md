@@ -104,6 +104,7 @@ Shows what would happen and changes nothing.
 | `cc save NAME` | Save the account you are logged in on now as NAME |
 | `cc rename OLD NEW` | Rename a saved account |
 | `cc remove NAME` | Delete a saved account (not the active one) |
+| `cc usage` | Show the 5-hour and weekly limits for every saved account |
 | `cc help` | Show the commands |
 | `claude-switch setup` | Add the `cc` shortcut to your shell |
 
@@ -115,6 +116,18 @@ cc remove personal
 ```
 
 Renaming keeps the login; nothing needs signing in again. `remove` refuses the active account, since that would leave your current login unsaved: switch to another account first. A removed account can be added back any time with `cc add NAME`.
+
+## Checking limits
+
+```
+$ cc usage
+* main       5h  12% (resets 11:40 AM, in 4h08m)   week  34% (resets Sun 3:00 AM, in 4d19h)
+  second     5h   0%   week 100% (resets 11:00 PM, in 15h28m)
+```
+
+The active account uses the live login as is. A saved account whose access token has expired is renewed first and the new login is saved back to that profile, so the next `cc NAME` still works. If the renewal is refused, the row says so and the profile is left untouched: sign it in again with `cc remove NAME && cc add NAME`.
+
+The limits come from an undocumented Anthropic endpoint. It can change without notice, so this command may break before the switcher itself does.
 
 ## What changes when you switch
 

@@ -20,6 +20,7 @@ claude-switch add NAME        sign in with a new account and save it as NAME
 claude-switch save NAME       save the current login as NAME
 claude-switch rename OLD NEW  rename a saved profile
 claude-switch remove NAME     delete a saved profile (not the active one)
+claude-switch usage           show 5-hour and weekly limits for every profile
 claude-switch setup           add the \`cc\` shortcut to your shell`;
 
 const die = (msg) => { console.error(msg); process.exit(1); };
@@ -197,6 +198,92 @@ function remove(name) {
   console.log(`Removed ${name}. Sign in again with \`cc add ${name}\` if you need it back.`);
 }
 
+// Undocumented endpoints (taken from Claude Code itself); they may change without notice.
+const CLIENT_ID = '9d1c250a-e61b-44d9-88ed-5944d1962f5e';
+const TOKEN_URL = localOverride('CLAUDE_SWITCH_TOKEN_URL', 'https://platform.claude.com/v1/oauth/token');
+const USAGE_URL = localOverride('CLAUDE_SWITCH_USAGE_URL', 'https://api.anthropic.com/api/oauth/usage');
+
+// Overrides exist for testing against a local stub; anything else could leak a refresh token.
+function localOverride(env, def) {
+  const v = process.env[env];
+  if (!v) return def;
+  if (!/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//.test(v)) die(`${env} may only point at http://127.0.0.1 or http://localhost.`);
+  return v;
+}
+
+const expired = (o) => !o.expiresAt || o.expiresAt < Date.now() + 60e3;
+
+function until(iso) {
+  const m = Math.round((Date.parse(iso) - Date.now()) / 60e3);
+  if (!(m > 0)) return 'now';
+  const d = Math.floor(m / 1440), h = Math.floor((m % 1440) / 60);
+  return d ? `${d}d${h}h` : `${h}h${String(m % 60).padStart(2, '0')}m`;
+}
+function at(iso) {
+  const d = new Date(iso), time = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  return d.toDateString() === new Date().toDateString() ? time : `${d.toLocaleDateString([], { weekday: 'short' })} ${time}`;
+}
+// A null window means none has started yet; a missing one means the reply changed shape.
+const pct = (w) => w === null ? '  0%' : w && typeof w.utilization === 'number'
+  ? `${Math.round(w.utilization)}%`.padStart(4) + (w.resets_at ? ` (resets ${at(w.resets_at)}, in ${until(w.resets_at)})` : '') : '   ?';
+
+// The token server rotates the refresh token, so a lost response cannot be retried: one attempt only.
+async function renew(name, data) {
+  const o = data.claudeAiOauth;
+  let r;
+  try {
+    r = await fetch(TOKEN_URL, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(15e3),
+      body: JSON.stringify({ grant_type: 'refresh_token', refresh_token: o.refreshToken, client_id: CLIENT_ID, scope: (o.scopes || []).join(' ') }),
+    });
+  } catch { throw new Error('could not reach the login server to renew this login'); }
+  if (!r.ok) throw new Error(`login renewal refused (HTTP ${r.status}); sign in again: cc remove ${name} && cc add ${name}`);
+  const j = await r.json().catch(() => ({}));
+  if (typeof j.access_token !== 'string' || typeof j.expires_in !== 'number') throw new Error('login server sent an unexpected reply; nothing saved');
+  const fresh = { ...o, accessToken: j.access_token, refreshToken: j.refresh_token || o.refreshToken, expiresAt: Date.now() + j.expires_in * 1000 };
+  if (typeof j.scope === 'string' && j.scope) fresh.scopes = j.scope.split(' ');
+  if (typeof j.refresh_token_expires_in === 'number') fresh.refreshTokenExpiresAt = Date.now() + j.refresh_token_expires_in * 1000;
+  store.write(PREFIX + name, { ...data, claudeAiOauth: fresh });
+  const check = (store.read(PREFIX + name) || {}).claudeAiOauth || {};
+  if (check.accessToken !== fresh.accessToken || check.refreshToken !== fresh.refreshToken) {
+    throw new Error(`renewed, but saving the new login failed; sign in again: cc remove ${name} && cc add ${name}`);
+  }
+  return fresh;
+}
+
+async function usageRow(name, live) {
+  let o;
+  if (live) {
+    // The active login belongs to the open sessions; renewing it here would race them.
+    o = live.claudeAiOauth;
+    if (expired(o)) return 'login expired; open Claude Code once to renew it';
+  } else {
+    const data = store.read(PREFIX + name);
+    o = data.claudeAiOauth;
+    if (expired(o)) o = await renew(name, data);
+  }
+  let r;
+  try {
+    r = await fetch(USAGE_URL, { headers: { Authorization: `Bearer ${o.accessToken}`, 'anthropic-beta': 'oauth-2025-04-20' }, signal: AbortSignal.timeout(15e3) });
+  } catch { return 'could not reach the usage server'; }
+  if (!r.ok) return `usage request failed (HTTP ${r.status})`;
+  const j = await r.json().catch(() => null);
+  if (!j) return 'usage server sent an unexpected reply';
+  return `5h ${pct(j.five_hour)}   week ${pct(j.seven_day)}`;
+}
+
+async function usage() {
+  const live = store.read(LIVE) || {};
+  const cur = activeName(live);
+  const names = store.names();
+  if (!names.length) return console.log('No saved profiles. Run: claude-switch save NAME');
+  for (const n of names) {
+    let row;
+    try { row = await usageRow(n, n === cur ? live : null); } catch (e) { row = e.message; }
+    console.log(`${n === cur ? '*' : ' '} ${n.padEnd(10)} ${row}`);
+  }
+}
+
 function setup() {
   if (WIN) {
     const prof = spawnSync('powershell', ['-NoProfile', '-Command', '$PROFILE'], { encoding: 'utf8' }).stdout.trim();
@@ -228,5 +315,6 @@ else if ((args[0] === 'add' || args[0] === 'save') && args.length === 2) {
   if (args[0] === 'add') add(args[1]); else { saveCurrent(args[1]); console.log(`Saved the current login as ${args[1]}.`); }
 } else if (args[0] === 'rename' && args.length === 3) rename(args[1], args[2]);
 else if (args[0] === 'remove' && args.length === 2) remove(args[1]);
-else if (args.length === 1 && !args[0].startsWith('-') && !['add', 'save', 'rename', 'remove', 'setup'].includes(args[0]) && !['help', '--help', '-h'].includes(args[0])) switchTo(args[0], dry, force);
+else if (args[0] === 'usage' && args.length === 1) usage().catch((e) => die(e.message));
+else if (args.length === 1 && !args[0].startsWith('-') && !['add', 'save', 'rename', 'remove', 'setup', 'usage'].includes(args[0]) && !['help', '--help', '-h'].includes(args[0])) switchTo(args[0], dry, force);
 else console.log(USAGE);

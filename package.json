@@ -1,6 +1,6 @@
 {
   "name": "@mrizwanashiq/claude-switch",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "description": "Switch the Claude Code account for every session on this machine, like gh auth switch. macOS, Windows, Linux.",
   "bin": {
     "claude-switch": "bin/claude-switch.js"
