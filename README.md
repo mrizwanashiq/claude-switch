@@ -172,6 +172,10 @@ npm uninstall -g @mrizwanashiq/claude-switch
 
 Then remove the `cc` line from your shell file (`~/.zshrc`, `~/.bashrc` or your PowerShell profile). Saved profiles stay until you delete them: the `Claude Code-profile-*` items in Keychain Access on macOS, or the `switch-profiles` folder elsewhere.
 
+## Author
+
+Built by [Rizwan Ashiq](https://rizwanashiq.com).
+
 ## License
 
 MIT
