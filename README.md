@@ -4,6 +4,8 @@ Switch the Claude Code account for every session on your machine, like `gh auth 
 
 Works on macOS, Windows and Linux. No dependencies.
 
+The story behind it, and how Claude Code stores logins: [read it on Medium](https://mrizwanashiq.medium.com/necessity-is-the-mother-of-invention-how-i-built-a-one-command-account-switcher-for-claude-code-090cb6c853fe).
+
 ## Requirements
 
 - Node.js 18 or newer
@@ -174,7 +176,7 @@ Then remove the `cc` line from your shell file (`~/.zshrc`, `~/.bashrc` or your 
 
 ## Author
 
-Built by [Rizwan Ashiq](https://rizwanashiq.com).
+Built by [Rizwan Ashiq](https://rizwanashiq.com). Read [how and why I built it](https://mrizwanashiq.medium.com/necessity-is-the-mother-of-invention-how-i-built-a-one-command-account-switcher-for-claude-code-090cb6c853fe).
 
 ## License
 
